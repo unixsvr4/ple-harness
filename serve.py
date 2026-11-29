@@ -59,7 +59,7 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
-TOOL_RESULT_CHARS = 30_000
+TOOL_RESULT_CHARS = int(os.environ.get("TOOL_RESULT_CHARS", "30000"))
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
@@ -67,6 +67,13 @@ MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# Free-tier mode (local dev on rate-limited keys): RATE_LIMIT_WAITS="35x40" retries 429s every 35 s up to 40 times,
+# and MAX_PROMPT_TOKENS caps the compaction threshold below a tokens-per-minute quota.
+_rlw = os.environ.get("RATE_LIMIT_WAITS", "")
+if _rlw:
+  _sec, _n = _rlw.split("x")
+  RETRY_WAITS = RETRY_WAITS + (int(_sec),) * int(_n)
+MAX_PROMPT_TOKENS = int(os.environ.get("MAX_PROMPT_TOKENS", "0"))
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -145,6 +152,23 @@ container, so they are real files of that format.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
+
+# Prompt ablations, switched on by name in PROMPT_ADDONS (comma-separated), measured one at a time on the dev set.
+ADDONS = {
+    # design items score 0.4 p + 0.6 G O': G is 0 unless every hard constraint holds, so check them all first
+    "verify": """
+- Before you finish, write down every requirement, limit and hard constraint the task states (codes, capacities, \
+clearances, budgets, file formats), check each one against your deliverables with code, and fix any that fails. \
+A design that meets every hard constraint beats a better-optimized one that breaks one.""",
+    "checklist": """
+- At the start, list every deliverable the task asks for (path, name, format, required contents) in a file \
+checklist.md outside the deliverable folders, and tick each item off as you finish and re-check it.""",
+}
+PROMPT_ADDONS = [a for a in os.environ.get("PROMPT_ADDONS", "").split(",") if a]
+assert all(a in ADDONS for a in PROMPT_ADDONS), PROMPT_ADDONS
+_rules_end = "\n\nWhen the work is done"
+assert _rules_end in SYSTEM
+SYSTEM = SYSTEM.replace(_rules_end, "".join(ADDONS[a] for a in PROMPT_ADDONS) + _rules_end, 1)
 
 MCP_DIRECT = """
 
@@ -336,7 +360,14 @@ def visible(text: str) -> str:
   Returns:
     The trimmed response text with inline `<think>` blocks removed.
   """
-  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+  text = re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S)
+  # Gemma (Gemini API) puts its reasoning inline as <thought>...</thought>, often nested and sometimes unclosed:
+  # drop everything from the first opening tag to the last closing tag (or to the end when none closes)
+  i = text.find("<thought>")
+  if i >= 0:
+    j = text.rfind("</thought>")
+    text = text[:i] + (text[j + len("</thought>"):] if j > i else "")
+  return text.replace("</thought>", "").strip()
 
 
 def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
@@ -1285,12 +1316,14 @@ class Agent:
       requires more room for output.
     """
     if not self.context_window:
-      return COMPACT_AT_TOKENS
-    room = min(self.output_ceiling, self.context_window // 2)
-    return max(
-        self.context_window // 4,
-        min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
-    )
+      at = COMPACT_AT_TOKENS
+    else:
+      room = min(self.output_ceiling, self.context_window // 2)
+      at = max(
+          self.context_window // 4,
+          min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
+      )
+    return min(at, MAX_PROMPT_TOKENS) if MAX_PROMPT_TOKENS else at
 
   def estimate_prompt_tokens(self) -> int:
     """Estimates prompt token count at four JSON characters per token.
