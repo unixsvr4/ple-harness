@@ -1,0 +1,6 @@
+.env
+*.key
+.gemini_key
+.hf_token
+local.env
+__pycache__/
