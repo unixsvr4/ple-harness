@@ -164,6 +164,14 @@ A design that meets every hard constraint beats a better-optimized one that brea
 - At the start, list every deliverable the task asks for (path, name, format, required contents) in a file \
 checklist.md outside the deliverable folders, and tick each item off as you finish and re-check it.""",
 }
+# finish gate: how many times a final answer goes back because named deliverables are missing (0: off)
+# early-finish review: one audit pass when less than this share of the time budget is used (0: off)
+REVIEW_EARLY = float(os.environ.get("REVIEW_EARLY", "0.25"))
+FINISH_GATE = int(os.environ.get("FINISH_GATE", "3"))
+# STEP_BUDGET: cap on model calls (0 = off) for quota-bound endpoints; at 60% the model is told to write every
+# deliverable now, each later tool result shows the calls left, and at the cap the run finishes with what exists.
+STEP_BUDGET = int(os.environ.get("STEP_BUDGET", "0"))
+STEP_WRITE_AT = float(os.environ.get("STEP_WRITE_AT", "0.6"))  # share of STEP_BUDGET at which "write it now" is sent
 PROMPT_ADDONS = [a for a in os.environ.get("PROMPT_ADDONS", "").split(",") if a]
 assert all(a in ADDONS for a in PROMPT_ADDONS), PROMPT_ADDONS
 _rules_end = "\n\nWhen the work is done"
@@ -767,7 +775,8 @@ class Reply:
           for c in self.calls.values()
       ]
     if self.reasoning:
-      message["reasoning_content"] = self.reasoning
+      # echo it under the field the server streamed it in: some servers (Cerebras) refuse reasoning_content
+      message[getattr(self, "reasoning_field", "reasoning_content")] = self.reasoning
     return drop_thinking(message, unless=signed)
 
 
@@ -859,6 +868,7 @@ class Agent:
     """
     mcp = await self.connect_mcp()
     left = self.session.time_left()
+    self.budget0 = left
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
     self.finish_margin = (
@@ -877,12 +887,34 @@ class Agent:
         },
         {"role": "user", "content": self.session.instruction},
     ]
+    libs = await self.python_modules()
+    if libs:
+      self.messages[0]["content"] += libs
     # head: the text of an answer cut off at the output limit
-    nudges, head = 0, ""
+    nudges, head, gates, steps = 0, "", 0, 0
+    grace = 0  # extra calls granted once at the step budget when deliverables are missing
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
+      steps += 1
+      if STEP_BUDGET and steps > STEP_BUDGET + grace:
+        await self.session.log(f"step budget {STEP_BUDGET}+{grace} reached")
+        problem = "" if grace else await self.missing_files()
+        if problem:
+          # c9: the budget ran out before any file was written, and the final
+          # summary claimed a zip that did not exist; grant a few calls to write it
+          grace = max(4, STEP_BUDGET // 5)
+          await self.session.log(f"grace {grace}: {problem[:160]}")
+          self.messages.append({"role": "user", "content": (
+              f"The model-call budget is used up, but {problem} You get {grace} more calls:"
+              " write the deliverables now with real values (one write_file or bash call per"
+              " file, run it, check the file exists), then give your final answer.")})
+          continue
+        miss = await self.missing_files()
+        if miss:
+          await self.fallback_write(miss)
+        return await self.finish("The model-call budget is used up.")
       try:
         reply = await self.complete(head=head)
       except OutOfTime:
@@ -915,7 +947,18 @@ class Agent:
               ),
           })
           continue
+        if visible(reply.text):
+          problem = (await self.finish_problem(text) if gates < FINISH_GATE
+                     else self.early_problem())
+          if problem:
+            gates += 1
+            await self.session.log(f"gate {gates}: {problem[:160]}")
+            self.messages.append({"role": "user", "content": problem})
+            continue
         if visible(reply.text) or nudges >= 2:
+          miss = await self.missing_files() if STEP_BUDGET else ""
+          if miss:
+            await self.fallback_write(miss)
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -944,8 +987,64 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if STEP_BUDGET:
+        rest = STEP_BUDGET - steps
+        if steps == int(STEP_BUDGET * STEP_WRITE_AT):
+          self.messages[-1]["content"] += (
+              f"\n[Only {rest} model calls remain. Write every required deliverable now as a complete"
+              " first version (real values, no placeholders, packaged as the task asks), then use the"
+              " remaining calls to check and correct it.]")
+        elif steps > STEP_BUDGET * STEP_WRITE_AT:
+          self.messages[-1]["content"] += f"\n[{rest} model calls left]"
+        if steps > STEP_BUDGET * STEP_WRITE_AT and steps % 2 == 0:
+          # c11: gpt-oss read the same files 7 times and never wrote; repeat until the deliverable exists
+          miss = await self.missing_files()
+          if miss:
+            self.messages[-1]["content"] += (
+                f"\n[STOP READING. {miss[0].upper() + miss[1:]} Your next call must be ONE python3 script that"
+                " writes every required file with your best values so far and packages them exactly as the"
+                " task asks. Improve it afterwards.]")
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  async def fallback_write(self, problem: str, tries: int = 2) -> None:
+    """c14: the model read inputs for the whole budget and never wrote a deliverable. With tools off, ask for one
+    python3 script that writes every missing file, and run it in the harness (up to `tries` attempts)."""
+    for attempt in range(tries):
+      self.messages.append({"role": "user", "content": (
+          f"Tools are now disabled, and {problem} Reply with ONLY one complete python3 script in a ```python"
+          " block that writes every missing deliverable at its exact path, with your best real values from what"
+          " you have read (no placeholders), creating directories and packaging (for example the zip) exactly as"
+          " the task asks. The harness will run your script.")})
+      # c16: at high effort the reasoning used the whole output limit and the reply was empty (finish=length):
+      # write the script at low effort
+      saved = self.effort
+      if self.effort:
+        self.effort = {**self.effort, "reasoning_effort": "low"}
+      try:
+        reply = await self.complete(tool_choice="none", head="")
+      except (CutOff, openai.OpenAIError, OutOfTime):
+        return
+      finally:
+        self.effort = saved
+      text = reply.text or ""
+      self.messages.append({"role": "assistant", "content": text or "(no reply)"})
+      blocks = re.findall(r"```(?:python3?|py)?[ \t]*\n(.*?)```", text, re.S)
+      code = max(blocks, key=len) if blocks else ""
+      if not code.strip() and re.search(r"(?m)^(import |from \w+ import )", text):
+        code = text[re.search(r"(?m)^(import |from \w+ import )", text).start():]   # an unfenced script
+      if not code.strip():
+        await self.session.log(f"fallback {attempt}: no script in the reply "
+                               f"({reply.finish}, {len(text)} chars): {text[:200]!r}")
+        continue
+      path = f"/tmp/ple_fallback_{attempt}.py"
+      out = await self.bash(f"cat > {path} <<'PLE_FALLBACK_EOF'\n{code}\nPLE_FALLBACK_EOF\n"
+                            f"cd {self.session.workdir} 2>/dev/null; python3 {path} 2>&1 | tail -40", 300)
+      await self.session.log(f"fallback {attempt}: {str(out)[-300:]}")
+      problem = await self.missing_files()
+      if not problem:
+        return
+      self.messages.append({"role": "user", "content": f"The script ran. Output tail: {str(out)[-1500:]}"})
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1392,11 +1491,11 @@ class Agent:
         delta = chunk.choices[0].delta
         reply.finish = chunk.choices[0].finish_reason or reply.finish
         reply.text += delta.content or ""
-        reply.reasoning += (
-            getattr(delta, "reasoning_content", None)
-            or getattr(delta, "reasoning", None)
-            or ""
-        )
+        if getattr(delta, "reasoning_content", None):
+          reply.reasoning += delta.reasoning_content
+        elif getattr(delta, "reasoning", None):
+          reply.reasoning += delta.reasoning
+          reply.reasoning_field = "reasoning"
         reply.extra = merged(reply.extra, extra_fields(delta, DELTA_FIELDS))
         for part in delta.tool_calls or []:
           reply.add_call(part)
@@ -1528,6 +1627,108 @@ class Agent:
     )
     await self.session.usage(
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
+    )
+
+  async def finish_problem(self, answer: str) -> str:
+    """Checks a final answer before accepting it (the finish gate).
+
+    Every deliverable path the task names and every file path the answer
+    claims must exist and be non-empty in the container. Models (gpt-oss in
+    c1) sometimes write a script, never run it, and report its output as
+    delivered.
+
+    Args:
+      answer: The visible text of the model's final answer.
+
+    Returns:
+      A message for the model naming what is missing, or "" if nothing is.
+    """
+    pat = (r"(?<![\w.])(/[\w./-]+\.(?:zip|xlsx|xls|csv|docx|pdf|dxf|ifc|json|md|txt|py"
+           r"|png|svg|yaml|yml))\b")
+    paths = set(re.findall(pat, self.session.instruction or ""))
+    paths |= set(re.findall(pat, answer or ""))
+    skip = ("/templates/", "/project/", "/library/")
+    paths = sorted(p for p in paths if not any(k in p for k in skip))[:40]
+    if not paths:
+      return self.early_problem()
+    quoted = " ".join("'" + p.replace("'", "") + "'" for p in paths)
+    try:
+      out = await self.bash(
+          f'for f in {quoted}; do [ -s "$f" ] || echo "MISSING $f"; done', 30
+      )
+    except Exception:  # pylint: disable=broad-except
+      return ""
+    missing = [l[8:] for l in str(out).splitlines() if l.startswith("MISSING ")]
+    if not missing:
+      return self.early_problem()
+    return (
+        "Before finishing, the harness checked your deliverables. These files"
+        " do not exist or are empty: " + ", ".join(missing) + ". Create them"
+        " now (run any script you wrote and check its output), replace any"
+        " placeholder values with real results computed from the project"
+        " files, then give your final answer again."
+    )
+
+  async def missing_files(self) -> str:
+    """Names the deliverable paths from the task statement that are missing or empty ("" if none)."""
+    pat = (r"(?<![\w.])(/[\w./-]+\.(?:zip|xlsx|xls|csv|docx|pdf|dxf|ifc|json|md|txt|py"
+           r"|png|svg|yaml|yml))\b")
+    skip = ("/templates/", "/project/", "/library/")
+    paths = sorted(p for p in set(re.findall(pat, self.session.instruction or ""))
+                   if not any(k in p for k in skip))[:40]
+    if not paths:
+      return ""
+    quoted = " ".join("'" + p.replace("'", "") + "'" for p in paths)
+    try:
+      out = await self.bash(f'for f in {quoted}; do [ -s "$f" ] || echo "MISSING $f"; done', 30)
+    except Exception:  # pylint: disable=broad-except
+      return ""
+    missing = [l[8:] for l in str(out).splitlines() if l.startswith("MISSING ")]
+    return ("these deliverables do not exist yet: " + ", ".join(missing) + ".") if missing else ""
+
+  async def python_modules(self) -> str:
+    """Tells the model which common Python modules the container has (c9 lost calls importing pandas)."""
+    mods = ("numpy pandas scipy openpyxl xlsxwriter docx reportlab fpdf matplotlib ezdxf "
+            "ifcopenshell pypdf PyPDF2 pdfplumber fitz sympy networkx")
+    code = ("import importlib.util as u;m='" + mods + "'.split();"
+            "print('HAVE',*[x for x in m if u.find_spec(x)]);print('LACK',*[x for x in m if not u.find_spec(x)])")
+    try:
+      out = str(await self.bash(f'python3 -c "{code}" 2>&1 | head -3', 30))
+    except Exception:  # pylint: disable=broad-except
+      return ""
+    have = next((l[5:].strip() for l in out.splitlines() if l.startswith("HAVE")), None)
+    lack = next((l[5:].strip() for l in out.splitlines() if l.startswith("LACK")), "")
+    if have is None:
+      return ""
+    return (f"\n\nPython modules in this container: {have or 'none of the common ones'}. Not installed (and"
+            f" there is no internet to install them): {lack or 'none'}. Use the standard library (csv,"
+            " json, zipfile, math) where a module is missing.")
+
+  def early_problem(self) -> str:
+    """Sends an early final answer back once for a review pass (REVIEW_EARLY).
+
+    gpt-oss finished wind-diaphragm-shear in 4 minutes of a 6 hour budget with
+    placeholder values (c1-c3). When less than REVIEW_EARLY of the starting
+    time budget has been used, the model is asked to audit its deliverables
+    against the task's specification once before it may finish.
+
+    Returns:
+      The review request, or "" when the answer may stand.
+    """
+    start, left = getattr(self, "budget0", None), self.session.time_left()
+    if (not REVIEW_EARLY or getattr(self, "reviewed", False) or not start
+        or left is None or (start - left) > REVIEW_EARLY * start):
+      return ""
+    self.reviewed = True
+    return (
+        f"You still have about {int(left / 60)} minutes. Before finishing, audit"
+        " your deliverables against the task: reopen the task statement and any"
+        " specification or template it names, and for every required table,"
+        " sheet, column, drawing layer and value check that it is present,"
+        " filled with real values computed from the project files (no"
+        " placeholders, examples or dummy numbers), consistent across files, and"
+        " within every stated limit. Fix everything you find, rebuild the"
+        " deliverables, then give your final answer again."
     )
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
