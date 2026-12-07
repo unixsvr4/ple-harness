@@ -1,101 +1,45 @@
-# custom-openai: full-featured custom harness on the OpenAI API
+# ple-harness: make it write
 
-The most complete reference harness in this repository. It talks to the model via the OpenAI Chat Completions API (the Responses API for OpenAI's GPT-6 models) using `MODEL_BASE_URL`, `MODEL_API_KEY`, and `MODEL_NAME`, so the exact same code runs against any `google-cloud/<id>` model (by default `google-cloud/gpt-oss-120b`) and, for local runs, against OpenAI or a model you serve ([`local-model`](../local-model/) uses `serve.py` unchanged). For a stripped-down version of the core loop in under 250 lines, see [`minimal`](../minimal/).
+A harness for [Physical Engineering's Last Exam](https://www.kaggle.com/competitions/physical-engineerings-last-exam).
+It started from the kit's `custom-openai` sample (Apache-2.0): OpenAI-compatible streaming, MCP discovery, context
+compaction and deadline-aware retries. It runs unchanged on any `google-cloud/*` model.
 
+On open models, the dominant failure in our dev runs was not wrong engineering. The run ended without the required
+files: the model was still reading drawings, PDFs and schedules when its budget ran out. Each layer added here
+answers one failure we measured.
+
+| Layer | What it does | Setting |
+|---|---|---|
+| Environment probe | Before the first script, lists the Python modules present and missing in the task container, so scripts do not die on `ModuleNotFoundError` | always on |
+| Step budget and write phase | Caps model calls. At `STEP_WRITE_AT` × budget the model is told to write every deliverable now, and each later tool result shows the calls left | `STEP_BUDGET` (0 = off), `STEP_WRITE_AT` (0.6) |
+| Finish gate | A final answer goes back to the model while any deliverable named in the instruction, or claimed in the answer, is missing or empty | `FINISH_GATE` (3) |
+| Early-finish review | One audit pass when the model finishes with less than this share of its time used | `REVIEW_EARLY` (0.25) |
+| Grace and fallback writer | At the budget with files missing: a short grace window, then one no-tools call (low reasoning effort) writes a script that produces every missing file; the harness runs it in the task container and checks again | automatic |
+| Prompt add-ons | `verify` (check every hard constraint with code before finishing), `checklist` (a deliverables checklist kept up to date), `register` (fill the requirement register as you go) | `PROMPT_ADDONS=verify,checklist,register` |
+
+Unchanged from the sample: the tools (`bash`, `read_file`, `write_file`, `edit_file`), direct MCP tools or
+`mcp_find`/`mcp_call` for large catalogs, head/tail truncation of large outputs, compaction at `COMPACT_AT_TOKENS`,
+retries with backoff, and the final summary three minutes before the deadline.
+
+Model-specific handling lives in the protocol layer only. Gemma's leaked `<thought>` blocks are stripped from the
+final message, and `max_completion_tokens` falls back to `max_tokens` when an endpoint rejects it.
+
+## Files
 | File | Purpose |
 |---|---|
-| `serve.py` | Agent loop, container and MCP tools, context compaction, and deadline management |
-| `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
-| `submission.yaml` | Model declaration, build command, and server startup command |
+| `serve.py` | Entry point: the taskbridge WebSocket server; hands each task to `harness.solve` |
+| `harness.py` | Agent loop, tools, the layers above, deadline management |
+| `taskbridge.py` | Serve protocol (from the kit) |
+| `submission.yaml` | Model declaration, install and serve commands, settings |
+| `artifacts/` | Dev-set outputs from `eval/run.py` |
 
-## How it works
-
-### Tools and MCP discovery
-The model gets four core tools that execute inside the task container: `bash`,
-`read_file`, `write_file` (with `append` support for large files), and
-`edit_file` (exact string replacement).
-
-When a task provides MCP servers (documents, spreadsheets, email, CAD, etc.),
-small catalogs (up to 128 total tools and under 40,000 characters of schema
-JSON) are exposed directly as function tools. When the catalog is larger, the
-prompt lists the available MCP servers and provides `mcp_find` and `mcp_call`
-tools so the model can search and invoke them on demand without bloating every
-prompt.
-
-### GPT-6 on the Responses API
-In a local run on `openai/<model>`, OpenAI's GPT-6 models (such as
-`gpt-6-astra`) reject requests that combine function tools with
-`reasoning_effort` on `/v1/chat/completions`, so `serve.py` calls them through
-the Responses API at `max` effort (and automatically falls back to the Responses
-API if any other model returns that `400`). The harness keeps its internal
-message history in Chat Completions format and converts it on each call, passing
-`store: false` and round-tripping output items (including encrypted reasoning
-items) across turns. All other models, including `local-model`, use Chat
-Completions.
-
-### Streaming and deadline handling
-Every model call is streamed. Tool calls execute and return results along with
-the remaining time from `limits.agent_timeout_sec`. If a response is truncated
-at the token limit or empty, the harness prompts the model to continue and
-stitches truncated replies together.
-
-`serve.py` caps every `bash` command's timeout so it ends before the wrap-up
-window. Three minutes before the task deadline, it interrupts any in-flight
-stream and asks the model for its final summary. If time runs out before the summary finishes,
-whatever text has streamed so far is sent as `final_message`.
-
-### Retries and context compaction
-Assistant messages preserve provider-specific fields (such as Gemini thought
-signatures and Claude signed thinking blocks), and Claude calls mark the system
-prompt and newest message with `cache_control` for prompt caching. Timeouts,
-`429` rate limits, `5xx` errors, dropped connections, mid-stream errors, and
-streams that end without a finish reason are retried up to five times with
-backoff (`RETRY_WAITS`, 5 seconds to 2 minutes, stopping before the wrap-up
-window) without adding failed partial responses to the conversation. If an
-endpoint rejects `max_completion_tokens`, the harness falls back to `max_tokens`
-or lowers the requested limit automatically.
-
-To keep long runs within the context window, large tool outputs are head/tail
-truncated immediately. Once the prompt exceeds `COMPACT_AT_TOKENS` (or if the
-endpoint returns a context-length error), the harness first trims older tool
-outputs that the model has already seen. If the conversation is still too large,
-it asks the model to summarize older turns into concise notes while preserving
-Claude's signed thinking blocks on the recent turns kept in history.
-
-## Configuring the model
-
-```yaml
-model_api: google-cloud/gpt-oss-120b
-```
-
-A `google-cloud/<id>` entry contains no API key; the harness reads the key from
-environment variables. To switch models, set `model_api` to another
-`google-cloud/<id>` model. For a local run on your own OpenAI key, set
-`model_api: openai/<model>` and put `OPENAI_API_KEY` in your environment or
-`--env-file`; such an entry is not accepted for submission
-([`docs/models.md`](../../docs/models.md#your-own-model-local-runs-only)).
-
-Optional settings under `env:` in `submission.yaml`:
-
-| Variable | Default | Description |
-|---|---|---|
-| `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per call (lowered automatically if the endpoint enforces a smaller cap). For GPT 6 Astra in a local run, whose reasoning counts toward it, set its maximum, `128000` |
-| `COMPACT_AT_TOKENS` | `150000` | Prompt token threshold that triggers context compaction (this sample sets `90000` for gpt-oss's 131,072-token window; raise it when you switch to a model with a larger one) |
-| `REASONING_EFFORT` | the model's highest | Reasoning level sent with each call: `max` for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for the others |
-
-## Debugging on your host
-
-To run `serve.py` directly on your host outside Docker:
-
+## Run locally
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-MODEL_BASE_URL=http://localhost:4000/v1 MODEL_API_KEY=$MODEL_PROXY_KEY MODEL_NAME=gpt-oss-120b PORT=8765 \
-    .venv/bin/python serve.py
+MODEL_BASE_URL=... MODEL_API_KEY=... MODEL_NAME=... PORT=8765 .venv/bin/python serve.py
+# from the competition repository:
+uv run python eval/run.py --url ws://127.0.0.1:8765 --name ple-harness --tasks <task>
 ```
 
-Then connect `eval/run.py` to it from the competition repository:
-
-```bash
-uv run python eval/run.py --url ws://127.0.0.1:8765 --name custom-openai --tasks data-center-site-model
-```
+## License
+Apache-2.0 (see LICENSE). Based on the `custom-openai` sample harness from google-research/ple.
